@@ -6,16 +6,16 @@ to reduce input lag and improve responsiveness specifically for Fortnite.
 
 REQUIREMENTS
   - Windows 10 or 11
-  - Python 3.8+  (python.org, "Add to PATH" during install)
+  - Python 3.8+  (python.org, "Add to PATH" during install) -- STANDARD
+    LIBRARY ONLY. No pip installs, no third-party packages (uses ctypes to
+    call the Windows API directly instead of psutil).
   - Must be run as Administrator (most tweaks touch HKLM / power settings)
-  - pip install psutil   (needed for the Fortnite process-priority watcher)
 
 HOW TO RUN
   1. Install Python if you don't have it: https://www.python.org/downloads/
-  2. pip install psutil
-  3. Save this file as fortnite_latency_tweaker.py
-  4. Right-click Command Prompt / PowerShell -> "Run as administrator"
-  5. Run:  python fortnite_latency_tweaker.py
+  2. Save this file as fortnite_latency_tweaker.py
+  3. Right-click Command Prompt / PowerShell -> "Run as administrator"
+  4. Run:  python fortnite_latency_tweaker.py
 
 WHAT IT DOES
   Each tweak is a checkbox. Before changing anything, the app reads the
@@ -30,21 +30,28 @@ WHAT IT DOES
     4. Disable mouse pointer acceleration ("Enhance Pointer Precision")
     5. Disable Nagle's Algorithm on network adapters (lower small-packet delay)
     6. Register Fortnite in the "Games" task priority list (System Responsiveness)
-    7. Fortnite Process Watcher: while running, automatically sets
-       FortniteClient-Win64-Shipping.exe to High priority and pins it away
-       from CPU core 0 (which handles most system/interrupt work), reverting
-       when the game closes or the watcher is stopped.
+    7. Fortnite Process Watcher: while FortniteClient-Win64-Shipping.exe is
+       running, raises its CPU *scheduling priority* one notch (to
+       "Above Normal") so the OS favors it over background tasks when
+       competing for CPU time. It does NOT pin/restrict which CPU cores the
+       game can use -- limiting cores is what actually risks lowering FPS,
+       so this script deliberately leaves affinity alone. There's nothing
+       to restore when the game exits: Windows never persists a manual
+       priority change across process restarts, and the watcher touches
+       nothing else about the process (no memory, no GPU, no render
+       settings), so it has no effect on frame rate itself.
 
   None of these touch game files, inject into the Fortnite process, modify
   anticheat (Easy Anti-Cheat), or require disabling antivirus/Windows
-  security features. The process watcher only calls documented Windows APIs
-  (SetPriorityClass / SetProcessAffinityMask) that any process manager (e.g.
-  Task Manager -> Set Priority) can do by hand.
+  security features. The process watcher only calls the same documented
+  Windows API (SetPriorityClass) that Task Manager -> Details -> Set
+  Priority uses, just automated via ctypes.
 
 OPTIONAL: PACKAGE AS A STANDALONE .EXE
   pip install pyinstaller
   pyinstaller --onefile --noconsole fortnite_latency_tweaker.py
-  (the .exe will appear in the "dist" folder)
+  (the .exe will appear in the "dist" folder; PyInstaller itself still
+  needs pip, but the script it packages no longer does)
 """
 
 import ctypes
@@ -61,11 +68,6 @@ try:
     import winreg
 except ImportError:
     winreg = None  # lets the file at least be inspected on non-Windows
-
-try:
-    import psutil
-except ImportError:
-    psutil = None  # process watcher tweak will be disabled with a message
 
 BACKUP_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tweaker_backup.json")
 FORTNITE_EXE = "FortniteClient-Win64-Shipping.exe"
@@ -337,16 +339,80 @@ TWEAKS = [
 
 
 # ---------------------------------------------------------------------------
-# Fortnite process watcher (priority + affinity while the game is running)
+# Fortnite process watcher (priority only -- no affinity, no FPS impact)
 # ---------------------------------------------------------------------------
+# Pure ctypes / Windows API implementation -- no pip installs required.
+
+TH32CS_SNAPPROCESS = 0x00000002
+PROCESS_SET_INFORMATION = 0x0200
+PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+ABOVE_NORMAL_PRIORITY_CLASS = 0x00008000
+
+
+class PROCESSENTRY32(ctypes.Structure):
+    _fields_ = [
+        ("dwSize", ctypes.c_uint32),
+        ("cntUsage", ctypes.c_uint32),
+        ("th32ProcessID", ctypes.c_uint32),
+        ("th32DefaultHeapID", ctypes.c_void_p),
+        ("th32ModuleID", ctypes.c_uint32),
+        ("cntThreads", ctypes.c_uint32),
+        ("th32ParentProcessID", ctypes.c_uint32),
+        ("pcPriClassBase", ctypes.c_long),
+        ("dwFlags", ctypes.c_uint32),
+        ("szExeFile", ctypes.c_char * 260),
+    ]
+
+
+def find_pid_by_name(exe_name):
+    """Enumerate running processes with CreateToolhelp32Snapshot (kernel32) --
+    no third-party packages needed."""
+    kernel32 = ctypes.windll.kernel32
+    snapshot = kernel32.CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0)
+    if snapshot == -1:
+        return None
+    try:
+        entry = PROCESSENTRY32()
+        entry.dwSize = ctypes.sizeof(PROCESSENTRY32)
+        found_pid = None
+        if kernel32.Process32First(snapshot, ctypes.byref(entry)):
+            while True:
+                name = entry.szExeFile.decode(errors="ignore")
+                if name.lower() == exe_name.lower():
+                    found_pid = entry.th32ProcessID
+                    break
+                if not kernel32.Process32Next(snapshot, ctypes.byref(entry)):
+                    break
+        return found_pid
+    finally:
+        kernel32.CloseHandle(snapshot)
+
+
+def set_process_priority_above_normal(pid):
+    kernel32 = ctypes.windll.kernel32
+    handle = kernel32.OpenProcess(PROCESS_SET_INFORMATION | PROCESS_QUERY_LIMITED_INFORMATION, False, pid)
+    if not handle:
+        return False
+    try:
+        return bool(kernel32.SetPriorityClass(handle, ABOVE_NORMAL_PRIORITY_CLASS))
+    finally:
+        kernel32.CloseHandle(handle)
+
 
 class FortniteWatcher:
     """
-    Watches for FortniteClient-Win64-Shipping.exe. While it's running, sets
-    its priority to HIGH and its CPU affinity to every core except core 0.
-    When the process exits, it simply stops -- Windows does not persist
-    manual priority/affinity across process restarts, so there is nothing
-    to "restore" once the game closes.
+    Watches for FortniteClient-Win64-Shipping.exe using only ctypes calls
+    into kernel32 (no pip packages). While it's running, nudges its CPU
+    scheduling priority up one notch, from Normal to Above Normal --
+    the same effect as Task Manager -> Details -> Set Priority.
+
+    Deliberately does NOT touch CPU affinity, GPU scheduling, or any render
+    setting: affinity pinning is what can actually reduce FPS by limiting
+    how many cores the game can use, so it's left alone. A priority bump
+    only changes how the OS scheduler arbitrates CPU time against OTHER
+    processes when there's contention; it never throttles or restricts
+    Fortnite itself. Nothing persists across a restart of the game, so
+    there is nothing to "restore" when it closes.
     """
 
     def __init__(self, log):
@@ -356,15 +422,12 @@ class FortniteWatcher:
         self._tuned_pid = None
 
     def start(self):
-        if psutil is None:
-            self.log("psutil is not installed -- run 'pip install psutil' to enable the Fortnite process watcher.")
-            return
         if self._thread and self._thread.is_alive():
             return
         self._stop_event.clear()
         self._thread = threading.Thread(target=self._run, daemon=True)
         self._thread.start()
-        self.log("Fortnite process watcher started. It will tune priority/affinity as soon as the game launches.")
+        self.log("Fortnite process watcher started (priority-only, no affinity changes -- FPS is not touched).")
 
     def stop(self):
         self._stop_event.set()
@@ -373,30 +436,16 @@ class FortniteWatcher:
 
     def _run(self):
         while not self._stop_event.is_set():
-            proc = self._find_fortnite()
-            if proc and proc.pid != self._tuned_pid:
-                try:
-                    proc.nice(psutil.HIGH_PRIORITY_CLASS)
-                    core_count = psutil.cpu_count(logical=True) or 1
-                    if core_count > 1:
-                        proc.cpu_affinity(list(range(1, core_count)))  # leave core 0 free for system/interrupts
-                    self._tuned_pid = proc.pid
-                    self.log(f"Fortnite detected (PID {proc.pid}) -- set to High priority, pinned off core 0.")
-                except (psutil.NoSuchProcess, psutil.AccessDenied) as e:
-                    self.log(f"Could not adjust Fortnite process: {e}")
-            elif not proc:
+            pid = find_pid_by_name(FORTNITE_EXE)
+            if pid and pid != self._tuned_pid:
+                if set_process_priority_above_normal(pid):
+                    self._tuned_pid = pid
+                    self.log(f"Fortnite detected (PID {pid}) -- CPU scheduling priority set to Above Normal.")
+                else:
+                    self.log(f"Fortnite detected (PID {pid}) but priority change failed (check admin rights).")
+            elif not pid:
                 self._tuned_pid = None
             time.sleep(3)
-
-    @staticmethod
-    def _find_fortnite():
-        for p in psutil.process_iter(["name"]):
-            try:
-                if p.info["name"] and p.info["name"].lower() == FORTNITE_EXE.lower():
-                    return p
-            except (psutil.NoSuchProcess, psutil.AccessDenied):
-                continue
-        return None
 
 
 # ---------------------------------------------------------------------------
@@ -438,7 +487,9 @@ class TweakerApp:
         watcher_frame.pack(fill="x", padx=20, pady=(0, 10))
         tk.Label(
             watcher_frame,
-            text="Automatically sets FortniteClient-Win64-Shipping.exe to High\npriority and pins it off CPU core 0 while it's running.",
+            text="Bumps FortniteClient-Win64-Shipping.exe to Above Normal CPU\n"
+                 "priority while it's running. No CPU affinity/core pinning,\n"
+                 "so it never reduces cores available to the game or the FPS.",
             font=("Segoe UI", 8), fg="#555", justify="left",
         ).pack(anchor="w")
         wbtn_frame = tk.Frame(watcher_frame)
